@@ -1,15 +1,16 @@
 //! Generic X11 / EWMH window backend.
 //!
 //! Unlike the compositor-specific backends (GNOME Shell, KWin, Hyprland, i3),
-//! this one talks plain [EWMH]/[ICCCM] through `wmctrl` + `xprop`, so it works
+//! this one talks plain [EWMH]/[ICCCM] through `wmctrl`, `xprop`, and x11rb, so it works
 //! on any reasonably standards-compliant X11 window manager that does not have
 //! a dedicated backend — Cinnamon/Muffin, MATE/Marco, Xfce/xfwm4, Openbox, etc.
 //! It is intentionally registered last so a session-native backend always wins
 //! when one is present.
 //!
 //! Window origins come from the X server, not from `wmctrl -lG`, whose x/y
-//! count the client's offset in its parent twice (#157). Width and height
-//! from wmctrl are the client size and stay. Bounds are the client area.
+//! count the client's offset in its parent twice (#157). Bounds are the client
+//! area. If the wmctrl listing crashes, the X server also supplies the window
+//! list and metadata.
 //!
 //! [EWMH]: https://specifications.freedesktop.org/wm-spec/latest/
 //! [ICCCM]: https://tronche.com/gui/x/icccm/
@@ -19,19 +20,38 @@ use crate::terminal::enrich_terminal_windows;
 use crate::windowing::registry::BackendProbe;
 use crate::windowing::types::{WindowBounds, WindowInfo};
 use crate::x11_display::{
-    frame_origin, is_native_x11_session as is_x11_session, with_x11_display, X11_QUERY_TIMEOUT,
+    frame_origin, is_native_x11_session as is_x11_session, with_x11_display, X11Display,
+    X11_QUERY_TIMEOUT,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::env;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use tokio::process::Command as TokioCommand;
 use tokio::time::{sleep, Duration};
+use x11rb::errors::ReplyError;
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConnectionExt as _, GetGeometryReply, GetPropertyReply, Window,
+};
+use x11rb::protocol::ErrorKind;
 
 pub const X11_BACKEND: &str = "x11";
 const GEOMETRY_VERIFY_ATTEMPTS: usize = 11;
 const GEOMETRY_VERIFY_DELAY: Duration = Duration::from_millis(50);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CLIENT_LIST_ENTRIES: u32 = 128 * 1024;
+// X11 property lengths are in 32-bit units, including for byte strings.
+const MAX_TEXT_PROPERTY_WORDS: u32 = 4096;
+
+x11rb::atom_manager! {
+    WindowAtoms: WindowAtomCookies {
+        _NET_WM_NAME,
+        UTF8_STRING,
+        _NET_WM_PID,
+        _NET_WM_DESKTOP,
+    }
+}
 
 pub(crate) fn can_exact_focus() -> bool {
     is_x11_session() && command_on_path("wmctrl") && command_on_path("xprop")
@@ -43,35 +63,42 @@ pub fn probe() -> BackendProbe {
     }
     let mut command = wmctrl();
     command.args(["-l", "-p", "-G", "-x"]);
-    match command_runner::output_blocking_with_timeout(
+    let listing = match command_runner::output_blocking_with_timeout(
         &mut command,
         "probe X11 windows",
         PROBE_TIMEOUT,
     ) {
-        Ok(output) if output.status.success() => {
-            // Listing only needs wmctrl, but the `focused` flag (and therefore
-            // focused_window() and activate_window's focus verification) comes
-            // from `_NET_ACTIVE_WINDOW` read via xprop. Without xprop we can list
-            // but cannot verify focus, so don't advertise focus capabilities.
-            let can_focus = can_exact_focus() && active_window_query().is_some();
-            BackendProbe {
-                id: X11_BACKEND,
-                ok: true,
-                can_list_windows: true,
-                can_focus_apps: can_focus,
-                can_focus_windows: can_focus,
-                detail: if can_focus {
-                    "wmctrl listed X11/EWMH windows".to_string()
-                } else {
-                    "wmctrl listed X11/EWMH windows; xprop missing, so focused-window verification is unavailable".to_string()
-                },
+        Ok(output) if output.status.success() => "wmctrl listed X11/EWMH windows",
+        Ok(output) if output.status.signal().is_some() => {
+            if let Err(error) = X11Display::connect().and_then(|display| managed_window_ids(&display))
+            {
+                return probe_fail(&format!(
+                    "wmctrl listing exited by signal; native X11 listing failed: {error}"
+                ));
             }
+            "X server listed X11/EWMH windows"
         }
-        Ok(output) => probe_fail(&format!(
-            "wmctrl -l failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Err(error) => probe_fail(&format!("wmctrl unavailable: {error}")),
+        Ok(output) => {
+            return probe_fail(&format!(
+                "wmctrl -l failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Err(error) => return probe_fail(&format!("wmctrl unavailable: {error}")),
+    };
+    // Exact focus still relies on activation via wmctrl and verification via xprop.
+    let can_focus = can_exact_focus() && active_window_query().is_some();
+    BackendProbe {
+        id: X11_BACKEND,
+        ok: true,
+        can_list_windows: true,
+        can_focus_apps: can_focus,
+        can_focus_windows: can_focus,
+        detail: if can_focus {
+            listing.to_string()
+        } else {
+            format!("{listing}; focused-window verification via xprop is unavailable")
+        },
     }
 }
 
@@ -104,19 +131,146 @@ async fn list_windows_with_focus_query(require_focus_query: bool) -> Result<Vec<
     let mut command = wmctrl_async();
     command.args(["-l", "-p", "-G", "-x"]);
     let output = command_runner::output(command, "run wmctrl -l -p -G -x").await?;
-    if !output.status.success() {
+    if !output.status.success() && output.status.signal().is_none() {
         bail!(
             "wmctrl -l -p -G -x failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
 
+    let mut windows = if output.status.success() {
+        let mut windows = parse_wmctrl_windows(&String::from_utf8_lossy(&output.stdout), None);
+        correct_client_origins(&mut windows).await;
+        windows
+    } else {
+        // Some wmctrl versions crash if a managed client lacks WM_CLIENT_MACHINE.
+        with_x11_display(X11_QUERY_TIMEOUT, list_native_windows)
+            .await?
+            .context("wmctrl listing exited by signal and native X11 listing failed")?
+    };
     let active_id =
         resolve_active_window_query(active_window_query_async().await, require_focus_query)?;
-    let mut windows = parse_wmctrl_windows(&String::from_utf8_lossy(&output.stdout), active_id);
-    correct_client_origins(&mut windows).await;
+    for window in &mut windows {
+        window.focused = active_id == Some(window.window_id);
+    }
     enrich_terminal_windows(&mut windows);
     Ok(windows)
+}
+
+fn managed_window_ids(display: &X11Display) -> Result<Vec<Window>> {
+    let conn = display.conn();
+    let atom = conn.intern_atom(true, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    if atom == x11rb::NONE {
+        bail!("_NET_CLIENT_LIST is unavailable");
+    }
+    let list = conn
+        .get_property(
+            false,
+            display.root(),
+            atom,
+            AtomEnum::WINDOW,
+            0,
+            MAX_CLIENT_LIST_ENTRIES,
+        )?
+        .reply()?;
+    if list.type_ != u32::from(AtomEnum::WINDOW) || list.bytes_after != 0 {
+        bail!("_NET_CLIENT_LIST is missing, invalid, or incomplete");
+    }
+    let ids = list.value32().context("_NET_CLIENT_LIST is not 32-bit")?;
+    Ok(ids.collect())
+}
+
+fn list_native_windows(display: &X11Display) -> Result<Vec<WindowInfo>> {
+    let ids = managed_window_ids(display)?;
+    let atoms = WindowAtoms::new(display.conn())?.reply()?;
+    let origins = display.client_origins(&ids);
+    let mut windows = Vec::with_capacity(ids.len());
+    for (id, origin) in ids.into_iter().zip(origins) {
+        match read_native_window(display, &atoms, id, origin) {
+            Ok(window) => windows.push(window),
+            // A client may close between reading the list and reading its properties.
+            Err(ReplyError::X11Error(error))
+                if matches!(error.error_kind, ErrorKind::Window | ErrorKind::Drawable) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    windows.sort_by_key(|window| window.window_id);
+    Ok(windows)
+}
+
+fn read_native_window(
+    display: &X11Display,
+    atoms: &WindowAtoms,
+    id: Window,
+    origin: Option<(i32, i32)>,
+) -> Result<WindowInfo, ReplyError> {
+    let conn = display.conn();
+    let property = |name: Atom, kind: Atom, words| conn.get_property(false, id, name, kind, 0, words);
+    let geometry = conn.get_geometry(id)?;
+    let title = property(atoms._NET_WM_NAME, atoms.UTF8_STRING, MAX_TEXT_PROPERTY_WORDS)?;
+    let legacy_title = property(
+        AtomEnum::WM_NAME.into(),
+        AtomEnum::STRING.into(),
+        MAX_TEXT_PROPERTY_WORDS,
+    )?;
+    let class = property(
+        AtomEnum::WM_CLASS.into(),
+        AtomEnum::STRING.into(),
+        MAX_TEXT_PROPERTY_WORDS,
+    )?;
+    let pid = property(atoms._NET_WM_PID, AtomEnum::CARDINAL.into(), 1)?;
+    let desktop = property(atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL.into(), 1)?;
+
+    let bounds = native_client_bounds(geometry.reply()?, origin);
+    let title_reply = title.reply()?;
+    let legacy_title_reply = legacy_title.reply()?;
+    let title = text_property(&title_reply)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|title| clean(title.trim_end_matches('\0')))
+        .or_else(|| text_property(&legacy_title_reply).and_then(latin1_text));
+    let class_reply = class.reply()?;
+    let mut class_names = text_property(&class_reply)
+        .unwrap_or_default()
+        .split(|&byte| byte == 0);
+    let pid = pid.reply()?.value32().and_then(|mut values| values.next());
+    let workspace = desktop
+        .reply()?
+        .value32()
+        .and_then(|mut values| values.next())
+        .and_then(|desktop| i32::try_from(desktop).ok());
+
+    Ok(WindowInfo {
+        window_id: u64::from(id),
+        title,
+        app_id: class_names.next().and_then(latin1_text),
+        wm_class: class_names.next().and_then(latin1_text),
+        pid: pid.filter(|pid| *pid != 0),
+        bounds: Some(bounds),
+        workspace,
+        focused: false,
+        hidden: false,
+        client_type: Some(X11_BACKEND.to_string()),
+        backend: X11_BACKEND.to_string(),
+        terminal: None,
+    })
+}
+
+fn text_property(reply: &GetPropertyReply) -> Option<&[u8]> {
+    (reply.format == 8 && reply.bytes_after == 0).then_some(reply.value.as_slice())
+}
+
+fn latin1_text(bytes: &[u8]) -> Option<String> {
+    let value: String = bytes.iter().copied().map(char::from).collect();
+    clean(value.trim_end_matches('\0'))
+}
+
+fn native_client_bounds(geometry: GetGeometryReply, origin: Option<(i32, i32)>) -> WindowBounds {
+    WindowBounds {
+        x: origin.map(|(x, _)| x),
+        y: origin.map(|(_, y)| y),
+        width: u32::from(geometry.width),
+        height: u32::from(geometry.height),
+    }
 }
 
 /// Replace wmctrl's double-counted x/y with the absolute client origin. When the
@@ -265,23 +419,42 @@ async fn query_window_geometry(window_id: u64) -> Option<X11Geometry> {
     let output = command_runner::output(command, "query X11 window geometry")
         .await
         .ok()?;
-    if !output.status.success() {
+    let native = output.status.signal().is_some();
+    let wmctrl_bounds = if output.status.success() {
+        parse_wmctrl_windows(&String::from_utf8_lossy(&output.stdout), None)
+            .into_iter()
+            .find(|window| window.window_id == window_id)?
+            .bounds
+    } else if native {
+        None
+    } else {
         return None;
-    }
-    let window = parse_wmctrl_windows(&String::from_utf8_lossy(&output.stdout), None)
-        .into_iter()
-        .find(|window| window.window_id == window_id)?;
-    let id = x11_window_id(&window);
-    let mut bounds = window.bounds?;
-    let (client_origin, extents) = with_x11_display(X11_QUERY_TIMEOUT, move |display| {
+    };
+    let id = u32::try_from(window_id).ok()?;
+    let (client_origin, extents, geometry) = with_x11_display(X11_QUERY_TIMEOUT, move |display| {
         let origin = display.client_origins(&[id]).into_iter().next().flatten();
         let extents = display.frame_extents(id).ok().flatten();
-        (origin, extents)
+        let geometry = if native {
+            display
+                .conn()
+                .get_geometry(id)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+        } else {
+            None
+        };
+        (origin, extents, geometry)
     })
     .await
-    .unwrap_or((None, None));
-    bounds.x = client_origin.map(|(x, _)| x);
-    bounds.y = client_origin.map(|(_, y)| y);
+    .unwrap_or_default();
+    let bounds = match wmctrl_bounds {
+        Some(mut bounds) => {
+            bounds.x = client_origin.map(|(x, _)| x);
+            bounds.y = client_origin.map(|(_, y)| y);
+            bounds
+        }
+        None => native_client_bounds(geometry?, client_origin),
+    };
     Some(X11Geometry {
         bounds,
         // No _NET_FRAME_EXTENTS means no decorations the WM will tell us about;
