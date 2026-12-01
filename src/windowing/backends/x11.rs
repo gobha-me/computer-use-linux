@@ -20,8 +20,8 @@ use crate::terminal::enrich_terminal_windows;
 use crate::windowing::registry::BackendProbe;
 use crate::windowing::types::{WindowBounds, WindowInfo};
 use crate::x11_display::{
-    frame_origin, is_native_x11_session as is_x11_session, with_x11_display, X11Display,
-    X11_QUERY_TIMEOUT,
+    frame_origin, is_native_x11_session as is_x11_session, with_x11_display, DeadlineStream,
+    X11Display, X11_QUERY_TIMEOUT,
 };
 use anyhow::{bail, Context, Result};
 use std::env;
@@ -30,17 +30,21 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use tokio::process::Command as TokioCommand;
 use tokio::time::{sleep, Duration};
-use x11rb::errors::ReplyError;
+use x11rb::cookie::Cookie;
+use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt as _, GetGeometryReply, GetPropertyReply, Window,
 };
 use x11rb::protocol::ErrorKind;
+use x11rb::rust_connection::RustConnection;
 
 pub const X11_BACKEND: &str = "x11";
 const GEOMETRY_VERIFY_ATTEMPTS: usize = 11;
 const GEOMETRY_VERIFY_DELAY: Duration = Duration::from_millis(50);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CLIENT_LIST_ENTRIES: u32 = 128 * 1024;
+// Pipeline across clients while bounding the number of outstanding property replies.
+const WINDOW_METADATA_BATCH_SIZE: usize = 256;
 // X11 property lengths are in 32-bit units, including for byte strings.
 const MAX_TEXT_PROPERTY_WORDS: u32 = 4096;
 
@@ -70,8 +74,8 @@ pub fn probe() -> BackendProbe {
     ) {
         Ok(output) if output.status.success() => "wmctrl listed X11/EWMH windows",
         Ok(output) if output.status.signal().is_some() => {
-            if let Err(error) = X11Display::connect().and_then(|display| managed_window_ids(&display))
-            {
+            let listing = X11Display::connect().and_then(|display| list_native_windows(&display));
+            if let Err(error) = listing {
                 return probe_fail(&format!(
                     "wmctrl listing exited by signal; native X11 listing failed: {error}"
                 ));
@@ -183,76 +187,110 @@ fn managed_window_ids(display: &X11Display) -> Result<Vec<Window>> {
 fn list_native_windows(display: &X11Display) -> Result<Vec<WindowInfo>> {
     let ids = managed_window_ids(display)?;
     let atoms = WindowAtoms::new(display.conn())?.reply()?;
-    let origins = display.client_origins(&ids);
     let mut windows = Vec::with_capacity(ids.len());
-    for (id, origin) in ids.into_iter().zip(origins) {
-        match read_native_window(display, &atoms, id, origin) {
-            Ok(window) => windows.push(window),
-            // A client may close between reading the list and reading its properties.
-            Err(ReplyError::X11Error(error))
-                if matches!(error.error_kind, ErrorKind::Window | ErrorKind::Drawable) => {}
-            Err(error) => return Err(error.into()),
+    for batch in ids.chunks(WINDOW_METADATA_BATCH_SIZE) {
+        let origins = display.client_origins(batch);
+        let requests = batch
+            .iter()
+            .map(|&id| NativeWindowCookies::request(display, &atoms, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (origin, request) in origins.into_iter().zip(requests) {
+            match request.into_window(origin) {
+                Ok(window) => windows.push(window),
+                // A client may close between reading the list and reading its properties.
+                Err(ReplyError::X11Error(error))
+                    if matches!(error.error_kind, ErrorKind::Window | ErrorKind::Drawable) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     windows.sort_by_key(|window| window.window_id);
     Ok(windows)
 }
 
-fn read_native_window(
-    display: &X11Display,
-    atoms: &WindowAtoms,
+type WindowCookie<'a, R> = Cookie<'a, RustConnection<DeadlineStream>, R>;
+
+struct NativeWindowCookies<'a> {
     id: Window,
-    origin: Option<(i32, i32)>,
-) -> Result<WindowInfo, ReplyError> {
-    let conn = display.conn();
-    let property = |name: Atom, kind: Atom, words| conn.get_property(false, id, name, kind, 0, words);
-    let geometry = conn.get_geometry(id)?;
-    let title = property(atoms._NET_WM_NAME, atoms.UTF8_STRING, MAX_TEXT_PROPERTY_WORDS)?;
-    let legacy_title = property(
-        AtomEnum::WM_NAME.into(),
-        AtomEnum::STRING.into(),
-        MAX_TEXT_PROPERTY_WORDS,
-    )?;
-    let class = property(
-        AtomEnum::WM_CLASS.into(),
-        AtomEnum::STRING.into(),
-        MAX_TEXT_PROPERTY_WORDS,
-    )?;
-    let pid = property(atoms._NET_WM_PID, AtomEnum::CARDINAL.into(), 1)?;
-    let desktop = property(atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL.into(), 1)?;
+    geometry: WindowCookie<'a, GetGeometryReply>,
+    title: WindowCookie<'a, GetPropertyReply>,
+    legacy_title: WindowCookie<'a, GetPropertyReply>,
+    class: WindowCookie<'a, GetPropertyReply>,
+    pid: WindowCookie<'a, GetPropertyReply>,
+    desktop: WindowCookie<'a, GetPropertyReply>,
+}
 
-    let bounds = native_client_bounds(geometry.reply()?, origin);
-    let title_reply = title.reply()?;
-    let legacy_title_reply = legacy_title.reply()?;
-    let title = text_property(&title_reply)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|title| clean(title.trim_end_matches('\0')))
-        .or_else(|| text_property(&legacy_title_reply).and_then(latin1_text));
-    let class_reply = class.reply()?;
-    let mut class_names = text_property(&class_reply)
-        .unwrap_or_default()
-        .split(|&byte| byte == 0);
-    let pid = pid.reply()?.value32().and_then(|mut values| values.next());
-    let workspace = desktop
-        .reply()?
-        .value32()
-        .and_then(|mut values| values.next())
-        .and_then(|desktop| i32::try_from(desktop).ok());
+impl<'a> NativeWindowCookies<'a> {
+    fn request(
+        display: &'a X11Display,
+        atoms: &WindowAtoms,
+        id: Window,
+    ) -> Result<Self, ConnectionError> {
+        let conn = display.conn();
+        let property =
+            |name: Atom, kind: Atom, words| conn.get_property(false, id, name, kind, 0, words);
+        Ok(Self {
+            id,
+            geometry: conn.get_geometry(id)?,
+            title: property(atoms._NET_WM_NAME, atoms.UTF8_STRING, MAX_TEXT_PROPERTY_WORDS)?,
+            legacy_title: property(
+                AtomEnum::WM_NAME.into(),
+                AtomEnum::STRING.into(),
+                MAX_TEXT_PROPERTY_WORDS,
+            )?,
+            class: property(
+                AtomEnum::WM_CLASS.into(),
+                AtomEnum::STRING.into(),
+                MAX_TEXT_PROPERTY_WORDS,
+            )?,
+            pid: property(atoms._NET_WM_PID, AtomEnum::CARDINAL.into(), 1)?,
+            desktop: property(atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL.into(), 1)?,
+        })
+    }
 
-    Ok(WindowInfo {
-        window_id: u64::from(id),
-        title,
-        app_id: class_names.next().and_then(latin1_text),
-        wm_class: class_names.next().and_then(latin1_text),
-        pid: pid.filter(|pid| *pid != 0),
-        bounds: Some(bounds),
-        workspace,
-        focused: false,
-        hidden: false,
-        client_type: Some(X11_BACKEND.to_string()),
-        backend: X11_BACKEND.to_string(),
-        terminal: None,
-    })
+    fn into_window(self, origin: Option<(i32, i32)>) -> Result<WindowInfo, ReplyError> {
+        let bounds = native_client_bounds(self.geometry.reply()?, origin);
+        let title_reply = self.title.reply()?;
+        let legacy_title_reply = self.legacy_title.reply()?;
+        let title = text_property(&title_reply)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|title| clean(title.trim_end_matches('\0')))
+            .or_else(|| text_property(&legacy_title_reply).and_then(latin1_text));
+        let class_reply = self.class.reply()?;
+        let class_bytes = text_property(&class_reply).unwrap_or_default();
+        // Use the same dot-separated field as wmctrl so existing selectors still match.
+        let class_field: String = class_bytes
+            .strip_suffix(&[0])
+            .unwrap_or(class_bytes)
+            .iter()
+            .copied()
+            .map(|byte| if byte == 0 { '.' } else { char::from(byte) })
+            .collect();
+        let class_field = class_field.split_whitespace().next().unwrap_or_default();
+        let (app_id, wm_class) = split_wm_class(class_field);
+        let pid = self.pid.reply()?.value32().and_then(|mut values| values.next());
+        let workspace = self
+            .desktop
+            .reply()?
+            .value32()
+            .and_then(|mut values| values.next())
+            .and_then(|desktop| i32::try_from(desktop).ok());
+
+        Ok(WindowInfo {
+            window_id: u64::from(self.id),
+            title,
+            app_id,
+            wm_class,
+            pid: pid.filter(|pid| *pid != 0),
+            bounds: Some(bounds),
+            workspace,
+            focused: false,
+            hidden: false,
+            client_type: Some(X11_BACKEND.to_string()),
+            backend: X11_BACKEND.to_string(),
+            terminal: None,
+        })
+    }
 }
 
 fn text_property(reply: &GetPropertyReply) -> Option<&[u8]> {
@@ -432,6 +470,10 @@ async fn query_window_geometry(window_id: u64) -> Option<X11Geometry> {
     };
     let id = u32::try_from(window_id).ok()?;
     let (client_origin, extents, geometry) = with_x11_display(X11_QUERY_TIMEOUT, move |display| {
+        // A withdrawn client can retain its X window and still answer GetGeometry.
+        if native && !managed_window_ids(display).is_ok_and(|ids| ids.contains(&id)) {
+            return (None, None, None);
+        }
         let origin = display.client_origins(&[id]).into_iter().next().flatten();
         let extents = display.frame_extents(id).ok().flatten();
         let geometry = if native {
@@ -619,8 +661,8 @@ fn parse_wmctrl_line(line: &str, active_id: Option<u64>) -> Option<WindowInfo> {
     })
 }
 
-/// `wmctrl -x` prints `WM_CLASS` as `instance.Class`. Map `instance` to
-/// `app_id` and `Class` to `wm_class`, mirroring the i3 backend.
+/// Split the `instance.Class` field at the first dot to preserve existing selectors,
+/// including for instances containing dots.
 fn split_wm_class(value: &str) -> (Option<String>, Option<String>) {
     match value.split_once('.') {
         Some((instance, class)) => (clean(instance), clean(class)),
