@@ -146,7 +146,7 @@ const DESCRIPTORS: &[BackendDescriptor] = &[
     BackendDescriptor {
         id: X11_BACKEND,
         failure_label: "X11/EWMH",
-        list_note: "Window list came from X11/EWMH (wmctrl). Terminal windows may include best-effort PTY and active-process context when the process tree is readable.",
+        list_note: "Window list came from X11/EWMH. Terminal windows may include best-effort PTY and active-process context when the process tree is readable.",
         missing_hint: "On other X11 window managers (Cinnamon, MATE, Xfce, Openbox, etc.), ensure wmctrl and xprop are installed.",
         can_exact_focus: true,
     },
